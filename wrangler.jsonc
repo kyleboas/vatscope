@@ -1,5 +1,5 @@
-// vatscope's Cloudflare Worker. Built and deployed by .github/workflows/worker.yml: scope checked out beside this repo
-// (../scope), its tools/build_site.py writing dist/, then `wrangler deploy`.
+// vatscope's Cloudflare Worker. Workers Builds deploys it on a push to main: `bash worker/build.sh` (scope beside this
+// repo, its tools/build_site.py writing dist/), then `npx wrangler deploy`.
 {
   "name": "vatscope",
   "main": "worker/index.ts",

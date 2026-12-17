@@ -40,7 +40,8 @@ bash vatscope/deploy/install-service.sh         # or, without root: systemd user
 vatscope also runs as a Cloudflare Worker (`worker/`, `wrangler.jsonc`): scope's Worker with `worker/vatsim.ts`,
 which is `vatsim.py` in TypeScript with the same answers. Each Cloudflare location fetches VATSIM's feed at most
 once per 15 s for everyone there, and shares an answer for an area for 2 s (the worldwide picture 5 s).
-`.github/workflows/worker.yml` builds and deploys it on a push to `main`, daily, and by hand. To try it:
+Cloudflare's Workers Builds deploys it on a push to `main` (`bash worker/build.sh`, then `npx wrangler deploy`);
+a change to scope, or a new FAA chart cycle (every 28 days), needs a rebuild started by hand. To try it:
 
 ```
 python3 scope/tools/build_site.py vatscope vatscope/dist --no-charts
