@@ -1,0 +1,17 @@
+// vatscope's Cloudflare Worker. Workers Builds deploys it on a push to main: `bash worker/build.sh` (scope beside this
+// repo, its tools/build_site.py writing dist/), then `npx wrangler deploy`.
+{
+  "name": "vatscope",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "dist/public",
+    "binding": "ASSETS",
+    // the API, and the build's data (which only the worker reads), go to the worker first; anything else is a file
+    "run_worker_first": ["/api/*", "/_data/*"]
+  },
+  "observability": { "enabled": true }
+  // vatscope.kyleboas.com still goes to coding through the tunnel. Once vatscope.<account>.workers.dev checks out,
+  // remove that hostname from the tunnel (and its DNS record), then add:
+  //   "routes": [{ "pattern": "vatscope.kyleboas.com", "custom_domain": true }]
+}
