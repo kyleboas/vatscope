@@ -14,7 +14,7 @@ const FAC: Record<number, string> = { 1: "Center", 2: "Clearance", 3: "Ground", 
 const CALL = /^[A-Z0-9_-]{2,20}$/;
 
 async function fetchJson(url: string, ttl: number): Promise<any> {
-  const r = await fetch(url, { headers: UA, cf: { cacheTtl: ttl, cacheEverything: true } });
+  const r = await fetch(url, { headers: UA, cf: { cacheTtl: ttl, cacheEverything: true }, signal: AbortSignal.timeout(10000) });
   if (!r.ok) throw new Error(`${r.status}`);
   return r.json();
 }
@@ -25,39 +25,47 @@ function parseT(s: string | undefined): number {
   return Number.isFinite(t) ? t / 1000 : 0;
 }
 
-/** one value, fetched when asked for and at least `every` seconds old (after a failure, not again for 10 s) */
+/** one value, fetched when asked for and at least `every` seconds old (after a failure, not again for 10 s). The last one
+ *  answers meanwhile, unless it's over `max` seconds old (nobody asked this machine for a while): then the new one is waited for.
+ *  The request that starts a fetch is kept alive until it's done (waitUntil): Cloudflare drops what an ended request left
+ *  running, and the fetch would never finish, nor another start. One still not done after 12 s is given up on */
 class Cached<T> {
   v: T | null = null; t = 0; err = ""; private tried = 0; private p?: Promise<void>;
-  constructor(private every: number, private load: () => Promise<T>) {}
+  constructor(private every: number, private load: (c: Ctx) => Promise<T>, private max = Infinity) {}
 
-  async get(): Promise<[T | null, number, string]> {
+  async get(c: Ctx): Promise<[T | null, number, string]> {
     const now = Date.now() / 1000;
+    if (this.p && now - this.tried >= 12) this.p = undefined;
     if (!this.p && now - this.t >= this.every && now - this.tried >= 10) {
       this.tried = now;
-      this.p = this.load().then(v => { this.v = v; this.t = Date.now() / 1000; this.err = ""; },
-        e => { this.err = (e && e.name) || "Error"; }).finally(() => { this.p = undefined; });
+      const p: Promise<void> = this.load(c).then(v => { this.v = v; this.t = Date.now() / 1000; this.err = ""; },
+        e => { this.err = (e && e.name) || "Error"; }).finally(() => { if (this.p === p) this.p = undefined; });
+      this.p = p;
+      c.ctx.waitUntil(p);
     }
-    if (this.p && !this.v) await this.p;    // nothing yet: wait for it; else answer with the last one meanwhile
+    if (this.p && (!this.v || now - this.t > this.max)) {     // (never on a fetch that hangs: the last answer, then)
+      await Promise.race([this.p, new Promise<void>(ok => setTimeout(ok, this.v ? 2000 : 8000))]);
+    }
     return [this.v, this.t, this.err];
   }
 }
 
 type Pilot = Record<string, any>;
-type Feed = { pilots: Pilot[]; byId: Map<string, Pilot>; controllers: any[]; atis: any[]; users: number; stamp: string };
+type Feed = { pilots: Pilot[]; byId: Map<string, Pilot>; controllers: any[]; atis: any[]; users: number; stamp: string; at: number };
 
 export class Live {
   private urls = new Cached(3600, async () => (await fetchJson(STATUS, 3600)).data || {});
-  feed = new Cached<Feed>(15, () => this.loadFeed());
-  private tx = new Cached<Map<string, any[]>>(60, async () =>
-    new Map((await fetchJson(await this.url("transceivers", TRANSCEIVERS), 60)).map((x: any) => [x.callsign, x.transceivers || []])));
+  feed = new Cached<Feed>(15, c => this.loadFeed(c), 25);
+  private tx = new Cached<Map<string, any[]>>(60, async c =>
+    new Map((await fetchJson(await this.url(c, "transceivers", TRANSCEIVERS), 60)).map((x: any) => [x.callsign, x.transceivers || []])));
   private prev = new Map<string, [number, number]>();   // cid -> (time, altitude), for vertical speed between feed updates
   private iata?: Map<string, Ap>;
   private major?: Ap[];
 
   constructor(private c: () => Ctx) {}
 
-  private async url(kind: string, dflt: string): Promise<string> {
-    const [u] = await this.urls.get();
+  private async url(c: Ctx, kind: string, dflt: string): Promise<string> {
+    const [u] = await this.urls.get(c);
     const opts: string[] = (u || {})[kind] || [];
     return opts.length ? opts[Math.floor(Math.random() * opts.length)] : dflt;
   }
@@ -90,8 +98,8 @@ export class Live {
   }
 
   // ---------------------------------------------------------------- pilots
-  private async loadFeed(): Promise<Feed> {
-    const d = await fetchJson(await this.url("v3", FEED), 15);
+  private async loadFeed(c: Ctx): Promise<Feed> {
+    const d = await fetchJson(await this.url(c, "v3", FEED), 15);
     const { byId } = await this.ix();
     const pos = (icao: string) => { const a = byId.get(icao); return a ? [a[5], a[6]] : [null, null]; };
     const now = Date.now() / 1000, pilots: Pilot[] = [], prev = new Map<string, [number, number]>();
@@ -122,33 +130,35 @@ export class Live {
     }
     this.prev = prev;
     return { pilots, byId: new Map(pilots.map(p => [p.id, p])), controllers: d.controllers || [], atis: d.atis || [],
-             users: (d.general || {}).unique_users || 0, stamp: (d.general || {}).update_timestamp || "" };
+             users: (d.general || {}).unique_users || 0, stamp: (d.general || {}).update_timestamp || "",
+             at: parseT((d.general || {}).update_timestamp) || now };
   }
 
   async area(lat: number, lon: number, nm: number) {
-    const [v, t, err] = await this.feed.get();
+    const [v, t, err] = await this.feed.get(this.c());
     const dlat = nm / 60 + 0.1, out: Pilot[] = [];
     for (const a of v?.pilots || []) {
       if (Math.abs(a.lat - lat) > dlat) continue;
       const d = gcNm(lat, lon, a.lat, a.lon);
       if (d <= nm) { const { fp: _, ...rest } = a; out.push({ ...rest, dist: pyRound(d, 1) }); }
     }
-    return { ok: !!t, err, t, src: "VATSIM", center: [pyRound(lat, 3), pyRound(lon, 3)], nm: pyRound(nm), aircraft: out };
+    // t is when VATSIM made the feed, the same on every machine, so the page can tell a new answer from an older one
+    return { ok: !!t, err, t: v?.at ?? t, src: "VATSIM", center: [pyRound(lat, 3), pyRound(lon, 3)], nm: pyRound(nm), aircraft: out };
   }
 
   private worldText?: [string, string];   // (the feed it was made from, its JSON): the same text for the same feed
   async everywhere(): Promise<string> {
-    const [v, t] = await this.feed.get();
-    const key = v ? v.stamp + t : "";
+    const [v, t] = await this.feed.get(this.c());
+    const key = v ? v.stamp + v.at : "";
     if (this.worldText?.[0] === key) return this.worldText[1];
     const ac = (v?.pilots || []).map(a => [a.id, a.lat, a.lon, pyRound(a.hdg), a.gs, pyRound(a.alt / 100), Math.trunc(a.ts), a.cs, a.ground ? 1 : 0]);
-    const text = JSON.stringify({ ok: !!t, t, every: 15, src: "VATSIM", ac, est: [] });
+    const text = JSON.stringify({ ok: !!t, t: v?.at ?? t, every: 15, src: "VATSIM", ac, est: [] });
     this.worldText = [key, text];
     return text;
   }
 
   async flight(fid: string) {
-    const [v] = await this.feed.get();
+    const [v] = await this.feed.get(this.c());
     const a = v?.byId.get(fid);
     if (!a) return { ok: false };
     const fp = a.fp || {}, r = a.route;
@@ -160,9 +170,9 @@ export class Live {
 
   // ---------------------------------------------------------------- ATC and ATIS
   async atc() {
-    const [v, t, err] = await this.feed.get();
+    const c = this.c(), [v, t, err] = await this.feed.get(c);
     if (!v) return { ok: false, err, atc: [] };
-    const [[tx], { byId }] = await Promise.all([this.tx.get(), this.ix()]);
+    const [[tx], { byId }] = await Promise.all([this.tx.get(c), this.ix()]);
     const out: any[] = [];
     for (const c of v.controllers) {
       let typ = FAC[c.facility];
@@ -214,7 +224,7 @@ export class Live {
   }
 
   async airportAtis(icao: string) {
-    const [[v], { byId }] = await Promise.all([this.feed.get(), this.ix()]);
+    const [[v], { byId }] = await Promise.all([this.feed.get(this.c()), this.ix()]);
     const out: any[] = [];
     for (const a of v?.atis || []) {
       const cs = (a.callsign || "").toUpperCase(), ap = this.airport(byId, cs.split("_")[0]);
@@ -237,7 +247,16 @@ export function provider(): Provider {
     traffic: use((lat: number, lon: number, nm: number) => live.area(lat, lon, nm)),
     world: use(() => live.everywhere()),
     // the real METAR only (VATSIM flies in real-world weather; the ATIS shown is the controllers')
-    atis: use(async (id: string) => ({ ...(await atis(id, false, UA)), atis: await live.airportAtis(id.toUpperCase()) })),
+    // `fast` (a page's first ask): the controllers' ATIS alone, marked partial, when the METAR takes over 150 ms more; the
+    // page then asks for all of it
+    async atis(c, id, kw) {
+      ctx = c;
+      const real = atis(id, false, UA), mine = await live.airportAtis(id.toUpperCase());
+      const d = kw.fast ? await Promise.race([real, new Promise<null>(ok => setTimeout(() => ok(null), 150))]) : await real;
+      if (d) return { ...d, atis: mine };
+      c.ctx.waitUntil(real);            // finished into the cache, for the ask that follows
+      return { atis: mine, metar: null, partial: true };
+    },
     endpoints: {
       atc: use(() => live.atc()),
       flight: (c: Ctx, s) => { ctx = c; return live.flight(s("id", 20)); },
